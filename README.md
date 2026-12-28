@@ -8,6 +8,7 @@ A self-hosted vault for recovery keys and backup codes, with a private encrypted
 
 - **Separate vaults** for each person. The panel never shows anyone else's keys, not even to the admin.
 - **Encrypted in the browser**, before anything reaches the server.
+- **Import the exact files** you were given, such as PDFs, key files and screenshots. They come back byte for byte. Up to 25 MB each.
 - **Tick off backup codes** as you use them.
 - **Encrypted backups** and a recovery code for a forgotten password.
 

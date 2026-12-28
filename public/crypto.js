@@ -62,6 +62,18 @@ export async function makeCredentials(password, rawVaultKey, userId) {
   };
 }
 
+export const MAX_FILE = 25 * 1024 * 1024;
+export const fingerprint = async (bytes) => toB64(await crypto.subtle.digest('SHA-256', bytes));
+export async function sealFile(key, id, bytes) {
+  const iv = random(12);
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(`file:${id}`) }, key, bytes);
+  return new Blob([iv, ct]);
+}
+export async function openFile(key, id, sealed) {
+  const all = new Uint8Array(sealed);
+  return new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: all.subarray(0, 12), additionalData: enc.encode(`file:${id}`) }, key, all.subarray(12)));
+}
+
 export const sealEntry = (key, id, entry) => seal(key, enc.encode(JSON.stringify(entry)), `entry:${id}`);
 export const openEntry = async (key, id, data) => JSON.parse(dec.decode(await open(key, data, `entry:${id}`)));
 

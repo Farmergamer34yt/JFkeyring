@@ -41,6 +41,11 @@ db.exec(`
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     id TEXT NOT NULL, rev INTEGER NOT NULL, data TEXT NOT NULL, updated_at INTEGER NOT NULL,
     PRIMARY KEY (user_id, id));
+  CREATE TABLE IF NOT EXISTS files (
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    id TEXT NOT NULL, item_id TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, id));
+  CREATE INDEX IF NOT EXISTS files_by_item ON files(user_id, item_id);
   CREATE TABLE IF NOT EXISTS invites (code_hash TEXT PRIMARY KEY, expires_at INTEGER NOT NULL);
 `);
 const q = (sql) => db.prepare(sql);
@@ -92,6 +97,8 @@ function str(v, max, re) {
   if (typeof v !== 'string' || !v || v.length > max || (re && !re.test(v))) throw new Fail(400, 'That request was not valid.');
   return v;
 }
+const MAX_FILE = 25 * 1024 * 1024;
+const USER_FILES = 500 * 1024 * 1024;
 const B64 = /^[A-Za-z0-9+/]+={0,2}$/;
 const SEALED = /^[A-Za-z0-9+/]+={0,2}\.[A-Za-z0-9+/]+={0,2}$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -249,7 +256,36 @@ const routes = {
   },
   'DELETE /api/items': (req, b) => {
     const { user } = requireUser(req);
-    q('DELETE FROM items WHERE user_id = ? AND id = ?').run(user.id, str(b.id, 36, UUID));
+    const id = str(b.id, 36, UUID);
+    transaction(() => {
+      q('DELETE FROM items WHERE user_id = ? AND id = ?').run(user.id, id);
+      q('DELETE FROM files WHERE user_id = ? AND item_id = ?').run(user.id, id);
+    });
+    return {};
+  },
+
+  'PUT /api/files': (req, body) => {
+    const { user } = requireUser(req);
+    const id = str(req.headers['x-file-id'], 36, UUID);
+    const item = str(req.headers['x-item-id'], 36, UUID);
+    if (body.length < 28) throw new Fail(400, 'That request was not valid.');
+    return transaction(() => {
+      if (q('SELECT 1 FROM files WHERE user_id = ? AND id = ?').get(user.id, id)) throw new Fail(409, 'That file is already saved.');
+      const used = q('SELECT COALESCE(SUM(size), 0) AS n FROM files WHERE user_id = ?').get(user.id).n;
+      if (used + body.length > USER_FILES) throw new Fail(413, 'Your vault can hold 500 MB of files. Delete some to make room.');
+      q('INSERT INTO files VALUES (?,?,?,?,?,?)').run(user.id, id, item, body.length, body, Date.now());
+      return {};
+    });
+  },
+  'GET /api/files': (req) => {
+    const { user } = requireUser(req);
+    const row = q('SELECT data FROM files WHERE user_id = ? AND id = ?').get(user.id, str(req.headers['x-file-id'], 36, UUID));
+    if (!row) throw new Fail(404, 'That file is no longer in your vault.');
+    return Buffer.from(row.data.buffer, row.data.byteOffset, row.data.byteLength);
+  },
+  'DELETE /api/files': (req, b) => {
+    const { user } = requireUser(req);
+    q('DELETE FROM files WHERE user_id = ? AND id = ?').run(user.id, str(b.id, 36, UUID));
     return {};
   },
 
@@ -299,15 +335,16 @@ const HEADERS = {
   'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Resource-Policy': 'same-origin', 'Cache-Control': 'no-store',
 };
 
-function readBody(req) {
+function readBody(req, limit, raw) {
   return new Promise((resolve, reject) => {
     const parts = []; let size = 0;
     req.on('data', (d) => {
       size += d.length;
-      if (size > 512 * 1024) { reject(new Fail(413, 'That entry is too large.')); req.removeAllListeners('data'); req.resume(); } else parts.push(d);
+      if (size > limit) { reject(new Fail(413, raw ? 'Files can be up to 25 MB each.' : 'That entry is too large.')); req.removeAllListeners('data'); req.resume(); } else parts.push(d);
     });
     req.on('error', reject);
     req.on('end', () => {
+      if (raw) return resolve(Buffer.concat(parts));
       try {
         const b = parts.length ? JSON.parse(Buffer.concat(parts).toString('utf8')) : {};
         if (!b || typeof b !== 'object') throw new Error();
@@ -324,8 +361,11 @@ const server = https.createServer({ ...certificate(), minVersion: 'TLSv1.2', kee
     const url = req.url.split('?')[0];
     const route = Object.hasOwn(routes, `${req.method} ${url}`) && routes[`${req.method} ${url}`];
     if (route) {
-      const body = req.method === 'GET' ? {} : await readBody(req);
-      return json(200, await route(req, body, req.socket.remoteAddress));
+      const raw = req.method === 'PUT' && url === '/api/files';
+      if (raw) requireUser(req);
+      const body = req.method === 'GET' ? {} : await readBody(req, raw ? MAX_FILE + 64 : 512 * 1024, raw);
+      const answer = await route(req, body, req.socket.remoteAddress);
+      return Buffer.isBuffer(answer) ? send(200, 'application/octet-stream', answer) : json(200, answer);
     }
     if (req.method === 'GET' && Object.hasOwn(FILES, url)) return sendFile(req, res, FILES[url]);
     json(404, { error: 'Not found.' });
