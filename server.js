@@ -5,6 +5,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { promisify } = require('node:util');
 const { execFileSync } = require('node:child_process');
+const zlib = require('node:zlib');
 const { isIP } = require('node:net');
 
 const PORT = Number(process.env.LISTEN_PORT || 8443);
@@ -274,12 +275,26 @@ const routes = {
   },
 };
 
-const FILES = Object.fromEntries([['/', 'index.html', 'text/html'], ['/app.js', 'app.js', 'text/javascript'],
-  ['/crypto.js', 'crypto.js', 'text/javascript'], ['/style.css', 'style.css', 'text/css'], ['/icon.svg', 'icon.svg', 'image/svg+xml']]
-  .map(([url, f, type]) => [url, { type: type + '; charset=utf-8', body: fs.readFileSync(path.join(__dirname, 'public', f)) }]));
+const FILES = Object.fromEntries([['/', 'index.html', 'text/html; charset=utf-8'], ['/app.js', 'app.js', 'text/javascript; charset=utf-8'],
+  ['/crypto.js', 'crypto.js', 'text/javascript; charset=utf-8'], ['/style.css', 'style.css', 'text/css; charset=utf-8'],
+  ['/icon.svg', 'icon.svg', 'image/svg+xml'], ['/icon.png', 'icon.png', 'image/png'], ['/manifest.json', 'manifest.json', 'application/manifest+json']]
+  .map(([url, f, type]) => {
+    const body = fs.readFileSync(path.join(__dirname, 'public', f));
+    return [url, { type, body, etag: `"${sha(body).slice(0, 24)}"`, br: type === 'image/png' ? null : zlib.brotliCompressSync(body) }];
+  }));
+
+function sendFile(req, res, f) {
+  const headers = { ...HEADERS, 'Content-Type': f.type, 'Cache-Control': 'no-cache', ETag: f.etag, Vary: 'Accept-Encoding' };
+  if (req.headers['if-none-match'] === f.etag) { res.writeHead(304, headers); return res.end(); }
+  const br = f.br && /\bbr\b/.test(req.headers['accept-encoding'] || '');
+  if (br) headers['Content-Encoding'] = 'br';
+  const body = br ? f.br : f.body;
+  res.writeHead(200, { ...headers, 'Content-Length': body.length });
+  res.end(body);
+}
 
 const HEADERS = {
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer',
   'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Resource-Policy': 'same-origin', 'Cache-Control': 'no-store',
 };
@@ -302,7 +317,7 @@ function readBody(req) {
   });
 }
 
-const server = https.createServer({ ...certificate(), minVersion: 'TLSv1.2' }, async (req, res) => {
+const server = https.createServer({ ...certificate(), minVersion: 'TLSv1.2', keepAliveTimeout: 65000, noDelay: true }, async (req, res) => {
   const send = (status, type, body) => { res.writeHead(status, { ...HEADERS, 'Content-Type': type }); res.end(body); };
   const json = (status, o) => send(status, 'application/json; charset=utf-8', JSON.stringify(o));
   try {
@@ -312,7 +327,7 @@ const server = https.createServer({ ...certificate(), minVersion: 'TLSv1.2' }, a
       const body = req.method === 'GET' ? {} : await readBody(req);
       return json(200, await route(req, body, req.socket.remoteAddress));
     }
-    if (req.method === 'GET' && Object.hasOwn(FILES, url)) return send(200, FILES[url].type, FILES[url].body);
+    if (req.method === 'GET' && Object.hasOwn(FILES, url)) return sendFile(req, res, FILES[url]);
     json(404, { error: 'Not found.' });
   } catch (e) {
     if (!(e instanceof Fail)) console.error(e);

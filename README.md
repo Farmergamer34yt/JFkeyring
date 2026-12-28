@@ -1,10 +1,40 @@
+<img src="public/icon.png" width="96" alt="">
+
 # JFkeyring
 
 A self-hosted vault for recovery keys and backup codes, with a private encrypted vault for each person.
 
+![An entry in JFkeyring](docs/vault.png)
+
+- **Separate vaults** for each person. The panel never shows anyone else's keys, not even to the admin.
+- **Encrypted in the browser**, before anything reaches the server.
+- **Tick off backup codes** as you use them.
+- **Encrypted backups** and a recovery code for a forgotten password.
+
+## Install on ZimaOS or CasaOS
+
+If this repository and its package are public:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Farmergamer34yt/JFkeyring/main/zimaos-install.sh | sudo bash
+```
+
+If they are private, run these from this folder on your own computer. Replace `you@SERVER_IP` with your server sign-in:
+
+```bash
+scp zimaos-install.sh you@SERVER_IP:/tmp/
+ssh -t you@SERVER_IP "sudo docker login ghcr.io -u Farmergamer34yt && sudo bash /tmp/zimaos-install.sh"
+```
+
+The sign-in asks for a GitHub token (classic) that has only the `read:packages` scope.
+
+The installer prints a private link for creating the admin account. The app runs at `https://SERVER_IP:8444`. Run the installer again to update. Vaults are kept.
+
+## Builds
+
 GitHub Actions builds the Docker image on every push to `main` and once a week, and publishes it to `ghcr.io/farmergamer34yt/jfkeyring`.
 
-## Run it
+## Run it on a Mac or another server
 
 On this computer, from this folder:
 
