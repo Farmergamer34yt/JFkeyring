@@ -46,6 +46,46 @@ async function api(method, url, body) {
   }
   return data;
 }
+async function putFile(itemId, id, sealed) {
+  const r = await fetch('/api/files', { method: 'PUT', headers: { Authorization: `Bearer ${S.token}`, 'X-File-Id': id, 'X-Item-Id': itemId, 'Content-Type': 'application/octet-stream' }, body: sealed })
+    .catch(() => { throw new Error('Could not reach the server. Check that it is running.'); });
+  if (!r.ok) {
+    const { error } = await r.json().catch(() => ({}));
+    if (r.status === 401 && S) lock('Your session ended. Sign in again.');
+    throw new Error(error || 'The file could not be saved.');
+  }
+}
+async function getFile(f) {
+  const r = await fetch('/api/files', { headers: { Authorization: `Bearer ${S.token}`, 'X-File-Id': f.id } }).catch(() => { throw new Error('Could not reach the server. Check that it is running.'); });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'The file could not be opened.');
+  let bytes;
+  try { bytes = await vault.openFile(S.key, f.id, await r.arrayBuffer()); } catch { throw new Error(`${f.name} is damaged and could not be decrypted.`); }
+  if (await vault.fingerprint(bytes) !== f.sha256) throw new Error(`${f.name} does not match the file you saved.`);
+  return bytes;
+}
+// Encrypts and stores files byte for byte. Returns what the entry needs to remember about them.
+async function storeFiles(itemId, files) {
+  const saved = [];
+  try {
+    for (const { name, bytes } of files) {
+      const id = crypto.randomUUID();
+      await putFile(itemId, id, await vault.sealFile(S.key, id, bytes));
+      saved.push({ id, name, size: bytes.length, sha256: await vault.fingerprint(bytes) });
+    }
+  } catch (e) { await dropFiles(saved); throw e; }
+  return saved;
+}
+const dropFiles = (files) => Promise.all(files.map((f) => api('DELETE', '/api/files', { id: f.id }).catch(() => {})));
+async function readFiles(list) {
+  const files = [...list];
+  const big = files.find((f) => f.size > vault.MAX_FILE);
+  if (big) throw new Error(`${big.name} is too large. Files can be up to 25 MB each.`);
+  return Promise.all(files.map(async (f) => {
+    try { return { name: f.name, bytes: new Uint8Array(await f.arrayBuffer()) }; } catch { throw new Error(`${f.name} could not be read. Choose files, not folders.`); }
+  }));
+}
+const fileSize = (n) => (n < 1024 ? `${n} bytes` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`);
+
 const field = (label, input, hint) => h('label', {}, label, hint && h('span', { class: 'soft small' }, hint), input);
 
 async function busy(btn, err, work, label = 'Working…') {
@@ -173,22 +213,56 @@ function shell() {
   mainEl = h('main');
   const find = h('input', { type: 'search', placeholder: 'Search', 'aria-label': 'Search entries', oninput: () => { search = find.value; drawList(); } });
   panes = h('div', { class: 'panes' },
-    h('nav', { class: 'list', 'aria-label': 'Entries' }, h('div', { class: 'tools' }, find, h('button', { class: 'main', onclick: () => edit(null) }, 'Add key')), listEl), mainEl);
+    h('nav', { class: 'list', 'aria-label': 'Entries' }, h('div', { class: 'tools' }, find, h('button', { class: 'main', onclick: () => edit(null) }, 'Add key'), importButton()), listEl), mainEl);
   root.replaceChildren(h('div', { class: 'shell' }, h('header', {},
     h('div', { class: 'brand' }, h('img', { src: '/icon.svg', alt: '' }), 'JFkeyring'),
     S.user.isAdmin && h('button', { onclick: people }, 'People'),
     h('button', { onclick: account }, 'Account'),
     h('button', { onclick: () => lock() }, 'Lock')), panes));
-  drawList(); show(null);
+  acceptDrops(); drawList(); show(null);
 }
+async function importFiles(list) {
+  const err = [];
+  let done = 0, last = null;
+  try {
+    for (const file of await readFiles(list)) {
+      toast(`Encrypting ${file.name}`);
+      const id = crypto.randomUUID();
+      const files = await storeFiles(id, [file]);
+      try { await save(id, { name: file.name, account: '', kind: 'file', codes: [], secret: '', notes: '', files }); } catch (e) { await dropFiles(files); throw e; }
+      done += 1; last = id;
+    }
+  } catch (e) { err.push(e.message); }
+  if (!S) return;
+  if (last) show(done === 1 ? last : null);
+  toast([done ? `Imported ${done} ${done === 1 ? 'file' : 'files'} exactly as ${done === 1 ? 'it was' : 'they were'}.` : '', ...err].filter(Boolean).join(' '));
+}
+function importButton() {
+  const input = h('input', { type: 'file', multiple: true, hidden: true, 'aria-label': 'Files to import', onchange: () => { importFiles(input.files).finally(() => { input.value = ''; }); } });
+  return [h('button', { onclick: () => input.click() }, 'Import files'), input];
+}
+function acceptDrops() {
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  const shellEl = root.firstChild;
+  shellEl.addEventListener('dragover', (e) => { if (hasFiles(e)) { e.preventDefault(); shellEl.classList.add('drop'); } });
+  shellEl.addEventListener('dragleave', (e) => { if (!shellEl.contains(e.relatedTarget)) shellEl.classList.remove('drop'); });
+  shellEl.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); shellEl.classList.remove('drop');
+    if (e.dataTransfer.files.length) importFiles(e.dataTransfer.files);
+  });
+}
+
+const attached = (e) => e.files || [];
 const left = (e) => e.codes.filter((c) => !c.used).length;
 function summary(e) {
+  if (e.kind === 'file') return [e.account, attached(e).length === 1 ? fileSize(attached(e)[0].size) : `${attached(e).length} files`].filter(Boolean).join(' · ');
   if (e.kind === 'key') return e.account || 'Recovery key';
   return `${left(e)} of ${e.codes.length} codes left${e.account ? ` · ${e.account}` : ''}`;
 }
 function drawList() {
   const words = search.trim().toLowerCase();
-  const rows = [...S.items].filter(([, { entry: e }]) => `${e.name} ${e.account} ${e.notes}`.toLowerCase().includes(words))
+  const rows = [...S.items].filter(([, { entry: e }]) => `${e.name} ${e.account} ${e.notes} ${attached(e).map((f) => f.name).join(' ')}`.toLowerCase().includes(words))
     .sort((a, b) => a[1].entry.name.localeCompare(b[1].entry.name));
   listEl.replaceChildren(...rows.map(([id, { entry: e }]) => h('li', {}, h('button', { 'aria-current': String(id === selected), onclick: () => show(id) },
     h('strong', {}, e.name), h('span', { class: 'small ' + (e.kind === 'codes' && left(e) <= 2 ? 'low' : 'soft') }, summary(e))))));
@@ -202,13 +276,13 @@ function show(id, revealed = false) {
   drawList();
   if (!id) {
     mainEl.replaceChildren(h('div', { class: 'stack' }, h('h1', {}, S.items.size ? 'Pick an entry' : 'Your vault is empty'),
-      h('p', { class: 'soft' }, S.items.size ? 'Choose one from the list to see its codes.' : 'Add the backup codes from your email, bank or password manager, or a disk recovery key.')));
+      h('p', { class: 'soft' }, S.items.size ? 'Choose one from the list to see its codes.' : 'Add backup codes or a recovery key, or drop the files you were given anywhere on this page.')));
     return;
   }
   const { entry: e } = S.items.get(id);
   const err = errorLine();
   const hide = (v) => (revealed ? v : '•'.repeat(Math.min(v.length, 16)));
-  const secret = e.kind === 'key'
+  const secret = e.kind === 'file' ? null : e.kind === 'key'
     ? h('pre', { class: 'secret' }, hide(e.secret))
     : h('ul', { class: 'codes' }, e.codes.map((c, i) => h('li', { class: c.used && 'used' }, h('code', {}, hide(c.v)),
       h('button', { class: 'link', onclick: () => copy(c.v), 'aria-label': `Copy code ${i + 1}` }, 'Copy'),
@@ -221,11 +295,27 @@ function show(id, revealed = false) {
       } }), 'Used'))));
   mainEl.replaceChildren(h('div', { class: 'stack' }, back(),
     h('div', {}, h('h1', {}, e.name), h('p', { class: 'soft' }, summary(e))),
-    h('div', { class: 'row' }, h('button', { class: 'main', onclick: () => show(id, !revealed) }, revealed ? 'Hide' : 'Reveal'),
+    h('div', { class: 'row' }, e.kind !== 'file' && h('button', { class: 'main', onclick: () => show(id, !revealed) }, revealed ? 'Hide' : 'Reveal'),
       e.kind === 'key' && h('button', { onclick: () => copy(e.secret) }, 'Copy key'),
       h('button', { onclick: () => edit(id) }, 'Edit')),
-    secret, err,
+    secret, fileList(e, err), err,
     e.notes && h('div', {}, h('h2', {}, 'Notes'), h('p', { class: 'notes' }, e.notes))));
+}
+
+function fileList(e, err) {
+  if (!attached(e).length) return null;
+  return h('ul', { class: 'codes files' }, attached(e).map((f) => {
+    const view = h('pre', { class: 'secret', hidden: true });
+    const get = h('button', { onclick: () => busy(get, err, async () => download(f.name, await getFile(f), 'application/octet-stream'), 'Opening…') }, 'Download');
+    const peek = h('button', { class: 'link', onclick: () => {
+      if (!view.hidden) { view.hidden = true; view.textContent = ''; peek.textContent = 'Show text'; return; }
+      busy(peek, err, async () => {
+        try { view.textContent = new TextDecoder('utf-8', { fatal: true }).decode(await getFile(f)); } catch (x) { throw x instanceof TypeError ? new Error('This is not a text file. Download it instead.') : x; }
+        view.hidden = false;
+      }, 'Opening…').then(() => { if (!view.hidden) peek.textContent = 'Hide text'; });
+    } }, 'Show text');
+    return h('li', {}, h('div', { class: 'grow' }, h('strong', {}, f.name), h('div', { class: 'soft small' }, fileSize(f.size))), f.size <= 200000 && peek, get, view);
+  }));
 }
 
 function edit(id) {
@@ -233,13 +323,22 @@ function edit(id) {
   selected = id; panes.classList.add('detail'); drawList();
   const name = h('input', { value: e.name, required: true, maxlength: 200, autocomplete: 'off' });
   const acct = h('input', { value: e.account, maxlength: 200, autocomplete: 'off', autocapitalize: 'none' });
-  const kind = h('select', { onchange: () => swap() }, h('option', { value: 'codes' }, 'One-time backup codes'), h('option', { value: 'key' }, 'A single recovery key or phrase'));
+  const kind = h('select', { onchange: () => swap() }, h('option', { value: 'codes' }, 'One-time backup codes'), h('option', { value: 'key' }, 'A single recovery key or phrase'), h('option', { value: 'file' }, 'A file, kept exactly as it is'));
   kind.value = e.kind;
   const secret = h('textarea', { class: 'mono', rows: 10, required: true, maxlength: 50000, autocomplete: 'off', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false',
-    value: e.kind === 'key' ? e.secret : e.codes.map((c) => c.v).join('\n') });
+    value: e.kind !== 'codes' ? e.secret : e.codes.map((c) => c.v).join('\n') });
   const hint = h('span', { class: 'soft small' });
   const title = h('span');
+  let keep = [...attached(e)];
+  const picker = h('input', { type: 'file', multiple: true });
+  const kept = h('div', { class: 'stack' });
+  const drawKept = () => kept.replaceChildren(...keep.map((f) => h('div', { class: 'row' }, h('span', { class: 'grow' }, `${f.name} (${fileSize(f.size)})`),
+    h('button', { type: 'button', class: 'danger', onclick: () => { keep = keep.filter((x) => x !== f); drawKept(); } }, 'Remove'))));
+  drawKept();
+  const secretLabel = h('label', {}, title, hint, secret);
   const swap = () => {
+    secretLabel.hidden = kind.value === 'file';
+    secret.required = kind.value !== 'file';
     title.textContent = kind.value === 'codes' ? 'Codes' : 'Key';
     hint.textContent = kind.value === 'codes' ? 'One per line. You can tick each one off as you use it.' : 'Saved exactly as you type it.';
   };
@@ -250,13 +349,17 @@ function edit(id) {
     const used = new Set(e.codes.filter((c) => c.used).map((c) => c.v));
     const lines = [...new Set(secret.value.split('\n').map((l) => l.trim()).filter(Boolean))];
     if (!name.value.trim()) throw new Error('Give this entry a name.');
-    if (!lines.length) throw new Error('Paste at least one code or key.');
     const codes = kind.value === 'codes';
-    await save(target, { name: name.value.trim(), account: acct.value.trim(), kind: kind.value, notes: notes.value.trim(),
-      codes: codes ? lines.map((v) => ({ v, used: used.has(v) })) : [], secret: codes ? '' : secret.value });
+    const added = await readFiles(picker.files);
+    if (kind.value === 'file' ? !keep.length && !added.length : !lines.length) throw new Error(kind.value === 'file' ? 'Choose at least one file.' : 'Paste at least one code or key.');
+    const stored = await storeFiles(target, added);
+    const entry = { name: name.value.trim(), account: acct.value.trim(), kind: kind.value, notes: notes.value.trim(),
+      codes: codes ? lines.map((v) => ({ v, used: used.has(v) })) : [], secret: kind.value === 'key' ? secret.value : '', files: [...keep, ...stored] };
+    try { await save(target, entry); } catch (x) { await dropFiles(stored); throw x; }
+    await dropFiles(attached(e).filter((f) => !keep.includes(f)));
     show(target); toast('Saved');
   }, field('Name', name, 'For example GitHub or FileVault'), field('Account (optional)', acct), field('What are you saving?', kind),
-  h('label', {}, title, hint, secret), field('Notes (optional)', notes));
+  secretLabel, h('div', { class: 'stack' }, kept, field('Files (optional)', picker, 'Stored exactly as they are, up to 25 MB each.')), field('Notes (optional)', notes));
   const cancel = h('button', { type: 'button', onclick: () => show(id) }, 'Cancel');
   const saveBtn = f.lastChild;
   f.append(h('div', { class: 'row' }, saveBtn, cancel));
@@ -300,7 +403,13 @@ function account() {
   const bp2 = h('input', { type: 'password', autocomplete: 'new-password', required: true });
   const backup = form('Download backup', async () => {
     checkNewPassword(bp.value, bp2.value);
-    const text = await vault.sealBackup(bp.value, [...S.items.values()].map((i) => i.entry));
+    const all = [];
+    for (const { entry } of S.items.values()) {
+      const files = [];
+      for (const f of attached(entry)) files.push({ name: f.name, size: f.size, sha256: f.sha256, data: vault.toB64(await getFile(f)) });
+      all.push({ ...entry, files });
+    }
+    const text = await vault.sealBackup(bp.value, all);
     download(`jfkeyring-backup-${new Date().toISOString().slice(0, 10)}.json`, text, 'application/json');
     bp.value = bp2.value = '';
     toast('Backup downloaded');
@@ -310,18 +419,22 @@ function account() {
   const rp = h('input', { type: 'password', autocomplete: 'off', required: true });
   const restore = form('Restore entries', async () => {
     const entries = await vault.openBackup(rp.value, await file.files[0].text());
-    const have = new Set([...S.items.values()].map((i) => JSON.stringify(i.entry)));
+    const print = (e) => JSON.stringify([e.name, e.account, e.kind, e.codes, e.secret, e.notes, attached(e).map((f) => [f.name, f.sha256])]);
+    const have = new Set([...S.items.values()].map((i) => print(i.entry)));
     let added = 0;
     for (const e of entries) {
-      if (have.has(JSON.stringify(e))) continue;
-      await save(crypto.randomUUID(), e); added++;
+      if (have.has(print(e))) continue;
+      const id = crypto.randomUUID();
+      const files = await storeFiles(id, attached(e).map((f) => ({ name: f.name, bytes: vault.fromB64(f.data) })));
+      try { await save(id, { ...e, files }); } catch (x) { await dropFiles(files); throw x; }
+      added++;
     }
     d.close(); show(null);
     toast(`Restored ${added} ${added === 1 ? 'entry' : 'entries'}. Skipped ${entries.length - added} already here.`);
   }, field('Backup file', file), field('Backup password', rp));
 
   const d = dialog(`Account: ${S.user.username}`,
-    h('section', { class: 'stack' }, h('h2', {}, 'Back up your keys'), h('p', { class: 'soft small' }, 'Downloads an encrypted copy of every entry. Keep it on another device.'), backup),
+    h('section', { class: 'stack' }, h('h2', {}, 'Back up your keys'), h('p', { class: 'soft small' }, 'Downloads an encrypted copy of every entry and file. Keep it on another device.'), backup),
     h('section', { class: 'stack' }, h('h2', {}, 'Restore a backup'), restore),
     h('section', { class: 'stack' }, h('h2', {}, 'Change password'), h('p', { class: 'soft small' }, 'You will get a new vault recovery code. The old one stops working.'), change));
 }
