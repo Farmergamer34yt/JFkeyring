@@ -1,13 +1,24 @@
 import * as vault from '/crypto.js';
+import * as totp from '/totp.js';
 
 const root = document.getElementById('app');
-const LOCK_AFTER = 10 * 60e3;
+const TRASH_DAYS = 30;
+const DAY = 864e5;
+const pref = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch { } },
+};
+const LOCK_CHOICES = [1, 5, 10, 30];
+const lockMinutes = () => (LOCK_CHOICES.includes(Number(pref.get('lock'))) ? Number(pref.get('lock')) : 10);
+const lockAfter = () => lockMinutes() * 60e3;
 
 let S = null;
 let signupsOpen = false;
 let selected = null;
 let search = '';
 let lastActive = Date.now();
+let lastPing = Date.now();
+let dirty = false;
 
 function h(tag, props = {}, ...kids) {
   const el = document.createElement(tag);
@@ -72,8 +83,9 @@ async function storeFiles(itemId, files) {
       const id = crypto.randomUUID();
       await putFile(itemId, id, await vault.sealFile(S.key, id, bytes));
       saved.push({ id, name, size: bytes.length, sha256: await vault.fingerprint(bytes) });
+      S.used += bytes.length;
     }
-  } catch (e) { await dropFiles(saved); throw e; }
+  } catch (e) { await dropFiles(saved); if (S) S.used -= saved.reduce((n, f) => n + f.size, 0); throw e; }
   return saved;
 }
 const dropFiles = (files) => Promise.all(files.map((f) => api('DELETE', '/api/files', { id: f.id }).catch(() => {})));
@@ -177,15 +189,17 @@ function showRecoveryCode(code, done) {
 
 async function enter(res, raw) {
   const key = await vault.vaultKey(raw);
-  S = { token: res.token, user: res.user, raw, key, items: new Map() };
+  S = { token: res.token, user: res.user, raw, key, items: new Map(), skew: 0, used: 0, limit: 0 };
   const session = S;
-  const { items } = await api('GET', '/api/items');
+  const { items, now, used, limit } = await api('GET', '/api/items');
+  Object.assign(session, { skew: now - Date.now(), used, limit });
   let broken = 0;
   await Promise.all(items.map(async (i) => {
     try { session.items.set(i.id, { rev: i.rev, entry: await vault.openEntry(key, i.id, i.data) }); } catch { broken++; }
   }));
-  selected = null; search = ''; lastActive = Date.now();
+  selected = null; search = ''; dirty = false; lastActive = lastPing = Date.now();
   shell();
+  emptyOldTrash();
   if (broken) toast(`${broken} ${broken === 1 ? 'entry' : 'entries'} could not be decrypted and may be damaged.`);
 }
 function lock(message) {
@@ -193,13 +207,26 @@ function lock(message) {
     fetch('/api/logout', { method: 'POST', headers: { Authorization: `Bearer ${S.token}` } }).catch(() => {});
     S.raw.fill(0);
   }
-  S = null; selected = null;
+  S = null; selected = null; dirty = false;
   document.querySelectorAll('dialog').forEach((d) => d.remove());
   document.title = 'JFkeyring';
   signIn(message);
 }
-for (const e of ['pointerdown', 'keydown', 'scroll']) addEventListener(e, () => { if (Date.now() - lastActive < LOCK_AFTER) lastActive = Date.now(); }, { capture: true, passive: true });
-const checkIdle = () => { if (S && Date.now() - lastActive >= LOCK_AFTER) lock('Locked after 10 minutes without activity.'); };
+for (const e of ['pointerdown', 'keydown', 'scroll']) addEventListener(e, () => { if (Date.now() - lastActive < lockAfter()) lastActive = Date.now(); }, { capture: true, passive: true });
+const checkIdle = () => {
+  if (!S) return;
+  const minutes = lockMinutes();
+  if (Date.now() - lastActive >= minutes * 60e3) return lock(`Locked after ${minutes} ${minutes === 1 ? 'minute' : 'minutes'} without activity.`);
+  // The server ends quiet sessions, so tell it when someone is still here, for example writing a long note.
+  if (lastActive > lastPing && Date.now() - lastPing > 5 * 60e3) { lastPing = Date.now(); api('GET', '/api/ping').catch(() => {}); }
+};
+addEventListener('beforeunload', (e) => { if (dirty) e.preventDefault(); });
+addEventListener('keydown', (e) => {
+  if (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || document.querySelector('dialog')) return;
+  const find = root.querySelector('input[type=search]');
+  if (find) { e.preventDefault(); find.focus(); }
+});
+const leaveEdit = () => !dirty || confirm('Leave without saving your changes?');
 setInterval(checkIdle, 5000);
 document.addEventListener('visibilitychange', checkIdle);
 
@@ -209,13 +236,14 @@ async function save(id, entry) {
   S.items.set(id, { rev, entry });
 }
 
-let listEl; let mainEl; let panes;
+let listEl; let mainEl; let panes; let trashBtn;
 function shell() {
   listEl = h('ul');
   mainEl = h('main');
+  trashBtn = h('button', { class: 'link trash', onclick: () => leaveEdit() && showTrash() });
   const find = h('input', { type: 'search', placeholder: 'Search', 'aria-label': 'Search entries', oninput: () => { search = find.value; drawList(); } });
   panes = h('div', { class: 'panes' },
-    h('nav', { class: 'list', 'aria-label': 'Entries' }, h('div', { class: 'tools' }, find, h('button', { class: 'main', onclick: () => edit(null) }, 'Add key'), importButton()), listEl), mainEl);
+    h('nav', { class: 'list', 'aria-label': 'Entries' }, h('div', { class: 'tools' }, find, h('button', { class: 'main', onclick: () => leaveEdit() && edit(null) }, 'Add key'), importButton()), listEl, trashBtn), mainEl);
   root.replaceChildren(h('div', { class: 'shell' }, h('header', {},
     h('div', { class: 'brand' }, h('img', { src: '/icon.svg', alt: '' }), 'JFkeyring'),
     S.user.isAdmin && h('button', { onclick: people }, 'People'),
@@ -224,6 +252,7 @@ function shell() {
   acceptDrops(); drawList(); show(null);
 }
 async function importFiles(list) {
+  if (dirty) return toast('Save or cancel your changes before importing files.');
   const err = [];
   let done = 0, last = null;
   try {
@@ -256,35 +285,101 @@ function acceptDrops() {
 }
 
 const attached = (e) => e.files || [];
+const live = () => [...S.items].filter(([, { entry }]) => !entry.deletedAt);
+const trashed = () => [...S.items].filter(([, { entry }]) => entry.deletedAt);
+const serverNow = () => Date.now() + S.skew;
+const trashDaysLeft = (e) => Math.max(0, Math.ceil(TRASH_DAYS - (serverNow() - e.deletedAt) / DAY));
+async function destroy(id) { await api('DELETE', '/api/items', { id }); S?.items.delete(id); }
+async function emptyOldTrash() {
+  for (const [id, { entry }] of trashed()) if (trashDaysLeft(entry) === 0) await destroy(id).catch(() => {});
+  if (S) drawList();
+}
 const left = (e) => e.codes.filter((c) => !c.used).length;
 function summary(e) {
   if (e.kind === 'file') return [e.account, attached(e).length === 1 ? fileSize(attached(e)[0].size) : `${attached(e).length} files`].filter(Boolean).join(' · ');
   if (e.kind === 'key') return e.account || 'Recovery key';
+  if (e.kind === 'totp') return ['Sign-in code', e.account].filter(Boolean).join(' · ');
   return `${left(e)} of ${e.codes.length} codes left${e.account ? ` · ${e.account}` : ''}`;
 }
 function drawList() {
   const words = search.trim().toLowerCase();
-  const rows = [...S.items].filter(([, { entry: e }]) => `${e.name} ${e.account} ${e.notes} ${attached(e).map((f) => f.name).join(' ')}`.toLowerCase().includes(words))
-    .sort((a, b) => a[1].entry.name.localeCompare(b[1].entry.name));
-  listEl.replaceChildren(...rows.map(([id, { entry: e }]) => h('li', {}, h('button', { 'aria-current': String(id === selected), onclick: () => show(id) },
-    h('strong', {}, e.name), h('span', { class: 'small ' + (e.kind === 'codes' && left(e) <= 2 ? 'low' : 'soft') }, summary(e))))));
-  if (!rows.length) listEl.append(h('li', { class: 'soft small tools' }, S.items.size ? 'Nothing matches that search.' : 'No keys saved yet.'));
+  const rows = live().filter(([, { entry: e }]) => `${e.name} ${e.account} ${e.notes} ${attached(e).map((f) => f.name).join(' ')}`.toLowerCase().includes(words))
+    .sort((a, b) => !!b[1].entry.pinned - !!a[1].entry.pinned || a[1].entry.name.localeCompare(b[1].entry.name));
+  listEl.replaceChildren(...rows.map(([id, { entry: e }]) => h('li', {}, h('button', { 'aria-current': String(id === selected), onclick: () => leaveEdit() && show(id) },
+    h('strong', {}, e.pinned ? `★ ${e.name}` : e.name), h('span', { class: 'small ' + (e.kind === 'codes' && left(e) <= 2 ? 'low' : 'soft') }, summary(e))))));
+  if (!rows.length) listEl.append(h('li', { class: 'soft small tools' }, live().length ? 'Nothing matches that search.' : 'No keys saved yet.'));
+  const bin = trashed().length;
+  trashBtn.hidden = !bin;
+  trashBtn.textContent = `Trash (${bin})`;
 }
 const back = () => h('button', { class: 'back link', onclick: () => show(null) }, 'All keys');
 
+function overview() {
+  const items = live();
+  if (!items.length) return h('div', { class: 'stack' }, h('h1', {}, 'Your vault is empty'), h('p', { class: 'soft' }, 'Add backup codes, a sign-in code or a recovery key, or drop the files you were given anywhere on this page.'));
+  const low = items.filter(([, { entry: e }]) => e.kind === 'codes' && left(e) <= 2);
+  const saved = Number(pref.get(`backup:${S.user.id}`));
+  const age = saved ? Math.floor((Date.now() - saved) / DAY) : null;
+  const stale = age === null || age >= 90;
+  return h('div', { class: 'stack' }, h('div', {}, h('h1', {}, 'Your vault'), h('p', { class: 'soft' }, `${items.length} ${items.length === 1 ? 'entry' : 'entries'} · ${fileSize(S.used)} of ${fileSize(S.limit)} used for files`)),
+    low.length > 0 && h('section', { class: 'stack' }, h('h2', {}, 'Running low on codes'), h('p', { class: 'soft small' }, 'Get new backup codes from these accounts before you run out.'),
+      h('ul', { class: 'codes' }, low.map(([id, { entry: e }]) => h('li', {}, h('div', { class: 'grow' }, h('strong', {}, e.name), h('div', { class: 'small low' }, summary(e))), h('button', { onclick: () => show(id) }, 'Open'))))),
+    h('section', { class: 'stack' }, h('h2', {}, 'Backup'), h('p', { class: stale ? 'low' : 'soft' }, age === null ? 'You have not downloaded a backup in this browser.' : age === 0 ? 'You downloaded a backup today.' : `Your last backup from this browser was ${age} ${age === 1 ? 'day' : 'days'} ago.`),
+      h('div', {}, h('button', { class: stale && 'main', onclick: account }, 'Back up now'))));
+}
+
+function showTrash() {
+  selected = null; dirty = false;
+  panes.classList.add('detail');
+  drawList();
+  const err = errorLine();
+  const rows = trashed().sort((a, b) => b[1].entry.deletedAt - a[1].entry.deletedAt);
+  mainEl.replaceChildren(h('div', { class: 'stack' }, back(), h('div', {}, h('h1', {}, 'Trash'), h('p', { class: 'soft' }, rows.length ? `Entries are deleted for good after ${TRASH_DAYS} days.` : 'The trash is empty.')),
+    rows.length > 0 && h('ul', { class: 'codes files' }, rows.map(([id, { entry: e }]) => {
+      const restore = h('button', { onclick: () => busy(restore, err, async () => { const { deletedAt, ...rest } = e; await save(id, rest); show(id); toast('Restored'); }) }, 'Restore');
+      const gone = h('button', { class: 'danger', onclick: () => {
+        if (confirm(`Delete "${e.name}" for good? This cannot be undone.`)) busy(gone, err, async () => { await destroy(id); S.used -= attached(e).reduce((n, f) => n + f.size, 0); showTrash(); });
+      } }, 'Delete for good');
+      const days = trashDaysLeft(e);
+      return h('li', {}, h('div', { class: 'grow' }, h('strong', {}, e.name), h('div', { class: 'soft small' }, `${days} ${days === 1 ? 'day' : 'days'} left`)), restore, gone);
+    })), err));
+}
+
+// A live sign-in code. The timer stops by itself once the entry is no longer on the page.
+function otpView(e, err) {
+  let p;
+  try { p = totp.parse(e.secret); } catch (x) { err.textContent = x.message; return null; }
+  const code = h('output', { class: 'otp', 'aria-label': 'Sign-in code' });
+  const wait = h('span', { class: 'soft small' });
+  const bar = h('progress', { max: p.period, 'aria-hidden': 'true' });
+  let shown = null;
+  const tick = async () => {
+    const now = serverNow(), step = Math.floor(now / 1000 / p.period), secs = totp.secondsLeft(p, now);
+    wait.textContent = `New code in ${secs} ${secs === 1 ? 'second' : 'seconds'}`;
+    bar.value = secs;
+    if (step === shown) return;
+    shown = step;
+    const text = await totp.code(p, now);
+    code.textContent = text.length === 6 ? `${text.slice(0, 3)} ${text.slice(3)}` : text;
+  };
+  tick();
+  const timer = setInterval(() => { if (code.isConnected && S) tick(); else clearInterval(timer); }, 500);
+  return h('div', { class: 'secret stack' }, h('div', { class: 'row' }, h('div', { class: 'grow' }, code), h('button', { class: 'main', onclick: async () => copy(await totp.code(p, serverNow())) }, 'Copy code')), bar, wait);
+}
+
 function show(id, revealed = false) {
-  selected = id;
+  selected = id; dirty = false;
   panes.classList.toggle('detail', !!id);
   drawList();
   if (!id) {
-    mainEl.replaceChildren(h('div', { class: 'stack' }, h('h1', {}, S.items.size ? 'Pick an entry' : 'Your vault is empty'),
-      h('p', { class: 'soft' }, S.items.size ? 'Choose one from the list to see its codes.' : 'Add backup codes or a recovery key, or drop the files you were given anywhere on this page.')));
+    mainEl.replaceChildren(overview());
     return;
   }
   const { entry: e } = S.items.get(id);
   const err = errorLine();
+  const pin = h('button', { 'aria-pressed': String(!!e.pinned), onclick: () => busy(pin, err, async () => { await save(id, { ...e, pinned: !e.pinned }); if (selected === id) show(id, revealed); }) }, e.pinned ? 'Unpin' : 'Pin');
   const hide = (v) => (revealed ? v : '•'.repeat(Math.min(v.length, 16)));
-  const secret = e.kind === 'file' ? null : e.kind === 'key'
+  const secret = e.kind === 'file' || (e.kind === 'totp' && !revealed) ? null : e.kind !== 'codes'
     ? h('pre', { class: 'secret' }, hide(e.secret))
     : h('ul', { class: 'codes' }, e.codes.map((c, i) => h('li', { class: c.used && 'used' }, h('code', {}, hide(c.v)),
       h('button', { class: 'link', onclick: () => copy(c.v), 'aria-label': `Copy code ${i + 1}` }, 'Copy'),
@@ -297,9 +392,10 @@ function show(id, revealed = false) {
       } }), 'Used'))));
   mainEl.replaceChildren(h('div', { class: 'stack' }, back(),
     h('div', {}, h('h1', {}, e.name), h('p', { class: 'soft' }, summary(e))),
-    h('div', { class: 'row' }, e.kind !== 'file' && h('button', { class: 'main', onclick: () => show(id, !revealed) }, revealed ? 'Hide' : 'Reveal'),
+    e.kind === 'totp' && otpView(e, err),
+    h('div', { class: 'row' }, e.kind !== 'file' && h('button', { class: e.kind !== 'totp' && 'main', onclick: () => show(id, !revealed) }, `${revealed ? 'Hide' : 'Reveal'}${e.kind === 'totp' ? ' setup key' : ''}`),
       e.kind === 'key' && h('button', { onclick: () => copy(e.secret) }, 'Copy key'),
-      h('button', { onclick: () => edit(id) }, 'Edit')),
+      pin, h('button', { onclick: () => edit(id) }, 'Edit')),
     secret, fileList(e, err), err,
     e.notes && h('div', {}, h('h2', {}, 'Notes'), h('p', { class: 'notes' }, e.notes))));
 }
@@ -322,10 +418,10 @@ function fileList(e, err) {
 
 function edit(id) {
   const e = id ? S.items.get(id).entry : { name: '', account: '', kind: 'codes', codes: [], secret: '', notes: '' };
-  selected = id; panes.classList.add('detail'); drawList();
+  selected = id; dirty = false; panes.classList.add('detail'); drawList();
   const name = h('input', { value: e.name, required: true, maxlength: 200, autocomplete: 'off' });
   const acct = h('input', { value: e.account, maxlength: 200, autocomplete: 'off', autocapitalize: 'none' });
-  const kind = h('select', { onchange: () => swap() }, h('option', { value: 'codes' }, 'One-time backup codes'), h('option', { value: 'key' }, 'A single recovery key or phrase'), h('option', { value: 'file' }, 'A file, kept exactly as it is'));
+  const kind = h('select', { onchange: () => swap() }, h('option', { value: 'codes' }, 'One-time backup codes'), h('option', { value: 'totp' }, 'Sign-in codes from an authenticator'), h('option', { value: 'key' }, 'A single recovery key or phrase'), h('option', { value: 'file' }, 'A file, kept exactly as it is'));
   kind.value = e.kind;
   const secret = h('textarea', { class: 'mono', rows: 10, required: true, maxlength: 50000, autocomplete: 'off', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false',
     value: e.kind !== 'codes' ? e.secret : e.codes.map((c) => c.v).join('\n') });
@@ -335,16 +431,24 @@ function edit(id) {
   const picker = h('input', { type: 'file', multiple: true });
   const kept = h('div', { class: 'stack' });
   const drawKept = () => kept.replaceChildren(...keep.map((f) => h('div', { class: 'row' }, h('span', { class: 'grow' }, `${f.name} (${fileSize(f.size)})`),
-    h('button', { type: 'button', class: 'danger', onclick: () => { keep = keep.filter((x) => x !== f); drawKept(); } }, 'Remove'))));
+    h('button', { type: 'button', class: 'danger', onclick: () => { keep = keep.filter((x) => x !== f); dirty = true; drawKept(); } }, 'Remove'))));
   drawKept();
   const secretLabel = h('label', {}, title, hint, secret);
   const swap = () => {
     secretLabel.hidden = kind.value === 'file';
     secret.required = kind.value !== 'file';
-    title.textContent = kind.value === 'codes' ? 'Codes' : 'Key';
-    hint.textContent = kind.value === 'codes' ? 'One per line. You can tick each one off as you use it.' : 'Saved exactly as you type it.';
+    title.textContent = { codes: 'Codes', totp: 'Setup key' }[kind.value] || 'Key';
+    hint.textContent = { codes: 'One per line. You can tick each one off as you use it.', totp: 'Paste the setup key, or the otpauth:// link from the QR code.' }[kind.value] || 'Saved exactly as you type it.';
   };
   swap();
+  secret.addEventListener('input', () => {
+    if (!/^\s*otpauth:/i.test(secret.value)) return;
+    try {
+      const p = totp.parse(secret.value);
+      kind.value = 'totp'; swap();
+      name.value ||= p.issuer || p.account; acct.value ||= p.account;
+    } catch { }
+  });
   const notes = h('textarea', { value: e.notes, maxlength: 10000 });
   const f = form('Save', async () => {
     const target = id || crypto.randomUUID();
@@ -354,23 +458,26 @@ function edit(id) {
     const codes = kind.value === 'codes';
     const added = await readFiles(picker.files);
     if (kind.value === 'file' ? !keep.length && !added.length : !lines.length) throw new Error(kind.value === 'file' ? 'Choose at least one file.' : 'Paste at least one code or key.');
+    if (kind.value === 'totp') totp.parse(secret.value);
     const stored = await storeFiles(target, added);
-    const entry = { name: name.value.trim(), account: acct.value.trim(), kind: kind.value, notes: notes.value.trim(),
-      codes: codes ? lines.map((v) => ({ v, used: used.has(v) })) : [], secret: kind.value === 'key' ? secret.value : '', files: [...keep, ...stored] };
+    const entry = { ...(e.pinned ? { pinned: true } : {}), name: name.value.trim(), account: acct.value.trim(), kind: kind.value, notes: notes.value.trim(),
+      codes: codes ? lines.map((v) => ({ v, used: used.has(v) })) : [], secret: kind.value === 'key' ? secret.value : kind.value === 'totp' ? secret.value.trim() : '', files: [...keep, ...stored] };
     try { await save(target, entry); } catch (x) { await dropFiles(stored); throw x; }
-    await dropFiles(attached(e).filter((f) => !keep.includes(f)));
+    const gone = attached(e).filter((f) => !keep.includes(f));
+    await dropFiles(gone);
+    S.used -= gone.reduce((n, f) => n + f.size, 0);
     show(target); toast('Saved');
   }, field('Name', name, 'For example GitHub or FileVault'), field('Account (optional)', acct), field('What are you saving?', kind),
   secretLabel, h('div', { class: 'stack' }, kept, field('Files (optional)', picker, 'Stored exactly as they are, up to 25 MB each.')), field('Notes (optional)', notes));
+  f.addEventListener('input', () => { dirty = true; });
   const cancel = h('button', { type: 'button', onclick: () => show(id) }, 'Cancel');
   const saveBtn = f.lastChild;
   f.append(h('div', { class: 'row' }, saveBtn, cancel));
   if (id) {
     const err = errorLine();
     const del = h('button', { type: 'button', class: 'danger', onclick: () => {
-      if (!confirm(`Delete "${e.name}"? This cannot be undone.`)) return;
-      busy(del, err, async () => { await api('DELETE', '/api/items', { id }); S.items.delete(id); show(null); toast('Deleted'); });
-    } }, 'Delete entry');
+      busy(del, err, async () => { await save(id, { ...e, deletedAt: serverNow() }); show(null); toast(`Moved to the trash for ${TRASH_DAYS} days.`); });
+    } }, 'Move to trash');
     f.append(err, h('div', {}, del));
   }
   mainEl.replaceChildren(h('div', { class: 'stack' }, h('h1', {}, id ? `Edit ${e.name}` : 'Add a key'), f));
@@ -406,7 +513,7 @@ function account() {
   const backup = form('Download backup', async () => {
     checkNewPassword(bp.value, bp2.value);
     const all = [];
-    for (const { entry } of S.items.values()) {
+    for (const [, { entry }] of live()) {
       const files = [];
       for (const f of attached(entry)) files.push({ name: f.name, size: f.size, sha256: f.sha256, data: vault.toB64(await getFile(f)) });
       all.push({ ...entry, files });
@@ -414,6 +521,8 @@ function account() {
     const text = await vault.sealBackup(bp.value, all);
     download(`jfkeyring-backup-${new Date().toISOString().slice(0, 10)}.json`, text, 'application/json');
     bp.value = bp2.value = '';
+    pref.set(`backup:${S.user.id}`, Date.now());
+    if (!selected && !dirty && !mainEl.querySelector('form')) show(null);
     toast('Backup downloaded');
   }, field('Backup password', bp, 'Needed to open the file. It can differ from your vault password.'), field('Type it again', bp2));
 
@@ -422,7 +531,7 @@ function account() {
   const restore = form('Restore entries', async () => {
     const entries = await vault.openBackup(rp.value, await file.files[0].text());
     const print = (e) => JSON.stringify([e.name, e.account, e.kind, e.codes, e.secret, e.notes, attached(e).map((f) => [f.name, f.sha256])]);
-    const have = new Set([...S.items.values()].map((i) => print(i.entry)));
+    const have = new Set(live().map(([, i]) => print(i.entry)));
     let added = 0;
     for (const e of entries) {
       if (have.has(print(e))) continue;
@@ -435,10 +544,16 @@ function account() {
     toast(`Restored ${added} ${added === 1 ? 'entry' : 'entries'}. Skipped ${entries.length - added} already here.`);
   }, field('Backup file', file), field('Backup password', rp));
 
+  const wait = h('select', { onchange: () => { pref.set('lock', wait.value); toast('Saved for this browser'); } }, LOCK_CHOICES.map((n) => h('option', { value: n }, `${n} ${n === 1 ? 'minute' : 'minutes'}`)));
+  wait.value = String(lockMinutes());
+  const outErr = errorLine();
+  const everywhere = h('button', { onclick: () => busy(everywhere, outErr, async () => { await api('POST', '/api/logout-all', {}); lock('You are signed out on every device.'); }) }, 'Sign out everywhere');
+
   const d = dialog(`Account: ${S.user.username}`,
     h('section', { class: 'stack' }, h('h2', {}, 'Back up your keys'), h('p', { class: 'soft small' }, 'Downloads an encrypted copy of every entry and file. Keep it on another device.'), backup),
     h('section', { class: 'stack' }, h('h2', {}, 'Restore a backup'), restore),
-    h('section', { class: 'stack' }, h('h2', {}, 'Change password'), h('p', { class: 'soft small' }, 'You will get a new vault recovery code. The old one stops working.'), change));
+    h('section', { class: 'stack' }, h('h2', {}, 'Change password'), h('p', { class: 'soft small' }, 'You will get a new vault recovery code. The old one stops working.'), change),
+    h('section', { class: 'stack' }, h('h2', {}, 'Locking'), field('Lock this browser after', wait), h('div', {}, everywhere), outErr));
 }
 
 async function people() {

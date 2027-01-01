@@ -170,6 +170,13 @@ const signupsOpen = () => q('SELECT v FROM meta WHERE k = ?').get('signups')?.v 
 const MAX_OPEN_ACCOUNTS = 100;
 const byName = (n) => q('SELECT * FROM users WHERE username = ?').get(n);
 
+// An upload that was cut off can leave a file that no entry points to. Nobody can reach it, but it still uses up space.
+function sweepFiles() {
+  q('DELETE FROM files WHERE created_at < ? AND NOT EXISTS (SELECT 1 FROM items i WHERE i.user_id = files.user_id AND i.id = files.item_id)').run(Date.now() - 864e5);
+}
+sweepFiles();
+setInterval(sweepFiles, 3600e3).unref();
+
 const routes = {
   'GET /api/status': () => ({ needsSetup: needsSetup(), signups: signupsOpen() }),
 
@@ -242,9 +249,13 @@ const routes = {
 
   'POST /api/logout': (req) => { sessions.delete(requireUser(req).key); return {}; },
 
+  'POST /api/logout-all': (req) => { endSessions(requireUser(req).user.id); return {}; },
+  'GET /api/ping': (req) => { requireUser(req); return {}; },
+
   'GET /api/items': (req) => {
     const { user } = requireUser(req);
-    return { items: q('SELECT id, rev, data FROM items WHERE user_id = ?').all(user.id) };
+    return { now: Date.now(), limit: USER_FILES, used: q('SELECT COALESCE(SUM(size), 0) AS n FROM files WHERE user_id = ?').get(user.id).n,
+      items: q('SELECT id, rev, data FROM items WHERE user_id = ?').all(user.id) };
   },
   'PUT /api/items': (req, b) => {
     const { user } = requireUser(req);
@@ -324,7 +335,7 @@ const routes = {
 
 const FILES = Object.fromEntries([['/', 'index.html', 'text/html; charset=utf-8'], ['/app.js', 'app.js', 'text/javascript; charset=utf-8'],
   ['/crypto.js', 'crypto.js', 'text/javascript; charset=utf-8'], ['/style.css', 'style.css', 'text/css; charset=utf-8'],
-  ['/icon.svg', 'icon.svg', 'image/svg+xml'], ['/icon.png', 'icon.png', 'image/png'], ['/manifest.json', 'manifest.json', 'application/manifest+json']]
+  ['/totp.js', 'totp.js', 'text/javascript; charset=utf-8'], ['/icon.svg', 'icon.svg', 'image/svg+xml'], ['/icon.png', 'icon.png', 'image/png'], ['/manifest.json', 'manifest.json', 'application/manifest+json']]
   .map(([url, f, type]) => {
     const body = fs.readFileSync(path.join(__dirname, 'public', f));
     return [url, { type, body, etag: `"${sha(body).slice(0, 24)}"`, br: type === 'image/png' ? null : zlib.brotliCompressSync(body) }];
