@@ -166,21 +166,26 @@ function requireAdmin(req) {
 }
 const signedIn = (u) => ({ token: startSession(u.id), user: { id: u.id, username: u.username, isAdmin: !!u.is_admin }, wrappedKey: u.wrapped_key });
 const needsSetup = () => q('SELECT COUNT(*) AS n FROM users').get().n === 0;
+const signupsOpen = () => q('SELECT v FROM meta WHERE k = ?').get('signups')?.v !== 'off';
+const MAX_OPEN_ACCOUNTS = 100;
 const byName = (n) => q('SELECT * FROM users WHERE username = ?').get(n);
 
 const routes = {
-  'GET /api/status': () => ({ needsSetup: needsSetup() }),
+  'GET /api/status': () => ({ needsSetup: needsSetup(), signups: signupsOpen() }),
 
   'POST /api/register': async (req, b, ip) => {
     throttle('register:' + ip, 60);
     const name = username(b.username);
     const id = str(b.id, 36, UUID);
-    const code = str(b.code, 128);
+    const code = b.code ? str(b.code, 128) : '';
     const c = await credentials(b.credentials);
     transaction(() => {
       const first = needsSetup();
       if (first) {
         if (!same(code, SETUP_CODE)) throw new Fail(403, 'That setup code is not right. Use the link the installer printed.');
+      } else if (!code) {
+        if (!signupsOpen()) throw new Fail(403, 'New accounts are by invite only. Ask the admin for a link.');
+        if (q('SELECT COUNT(*) AS n FROM users').get().n >= MAX_OPEN_ACCOUNTS) throw new Fail(403, 'This server has reached its limit of 100 accounts. Ask the admin for a link.');
       } else {
         const inv = q('SELECT * FROM invites WHERE code_hash = ?').get(sha(code));
         if (!inv || inv.expires_at < Date.now()) throw new Fail(403, 'That invite was already used or has expired. Ask the admin for a new one.');
@@ -292,7 +297,13 @@ const routes = {
   'GET /api/users': (req) => {
     requireAdmin(req);
     return { users: q(`SELECT u.id, u.username, u.is_admin AS isAdmin, u.created_at AS createdAt, COUNT(i.id) AS entries
-      FROM users u LEFT JOIN items i ON i.user_id = u.id GROUP BY u.id ORDER BY u.username`).all() };
+      FROM users u LEFT JOIN items i ON i.user_id = u.id GROUP BY u.id ORDER BY u.username`).all(), signups: signupsOpen() };
+  },
+  'PUT /api/signups': (req, b) => {
+    requireAdmin(req);
+    if (typeof b.open !== 'boolean') throw new Fail(400, 'That request was not valid.');
+    q('INSERT OR REPLACE INTO meta VALUES (?, ?)').run('signups', b.open ? 'on' : 'off');
+    return { open: b.open };
   },
   'POST /api/invites': (req) => {
     requireAdmin(req);

@@ -4,6 +4,7 @@ const root = document.getElementById('app');
 const LOCK_AFTER = 10 * 60e3;
 
 let S = null;
+let signupsOpen = false;
 let selected = null;
 let search = '';
 let lastActive = Date.now();
@@ -125,6 +126,7 @@ function signIn(message) {
     const res = await api('POST', '/api/login', { username: name.value, auth: p.auth });
     await enter(res, await vault.open(p.key, res.wrappedKey, `key:${res.user.id}`));
   }, field('Username', name), field('Password', pass)),
+  signupsOpen && h('button', { onclick: () => register('', false) }, 'Create an account'),
   h('button', { class: 'link', onclick: recover }, 'Forgot your password?'));
 }
 
@@ -132,9 +134,9 @@ function register(code, first) {
   const name = h('input', { autocomplete: 'username', autocapitalize: 'none', spellcheck: 'false', required: true });
   const codeInput = h('input', { value: code, required: true, autocomplete: 'off' });
   const pw = newPasswordFields();
-  gate(first ? 'Create the admin account' : 'Create your vault',
-    first ? 'The admin can invite and remove people, but cannot open their vaults.' : 'Only you will be able to open it, not even the admin.',
-    form('Create vault', async () => {
+  gate(first ? 'Create the admin account' : 'Create your account',
+    first ? 'The admin can invite and remove people, but cannot open their vaults.' : 'You get a private vault. Nobody else can open it, not even the admin.',
+    form(first ? 'Create vault' : 'Create account', async () => {
       checkNewPassword(pw.a.value, pw.b.value);
       const id = crypto.randomUUID();
       const raw = vault.newVaultKey();
@@ -142,7 +144,7 @@ function register(code, first) {
       const res = await api('POST', '/api/register', { id, username: name.value, code: codeInput.value.trim(), credentials });
       history.replaceState(null, '', '/');
       showRecoveryCode(recoveryCode, () => enter(res, raw));
-    }, !code && field(first ? 'Setup code' : 'Invite code', codeInput, first ? 'The installer printed this.' : null), field('Username', name), ...pw.els),
+    }, first && !code && field('Setup code', codeInput, 'The installer printed this.'), field('Username', name), ...pw.els),
     !first && h('button', { class: 'link', onclick: () => { history.replaceState(null, '', '/'); signIn(); } }, 'I already have an account'));
 }
 
@@ -448,17 +450,26 @@ async function people() {
     const link = `${location.origin}/#invite=${code}`;
     out.replaceChildren(h('p', { class: 'small' }, 'Send this link to one person. It works once and expires in 7 days.'), h('div', { class: 'code small' }, link), h('div', {}, h('button', { onclick: () => copy(link) }, 'Copy link')));
   }) }, 'Create invite link');
+  const open = h('input', { type: 'checkbox', onchange: async () => {
+    const want = open.checked;
+    open.disabled = true; err.textContent = '';
+    try { signupsOpen = (await api('PUT', '/api/signups', { open: want })).open; toast(want ? 'People can now create their own accounts.' : 'New accounts now need an invite link.'); } catch (e) { open.checked = !want; err.textContent = e.message; }
+    open.disabled = false;
+  } });
   const load = async () => {
-    const { users } = await api('GET', '/api/users');
+    const { users, signups } = await api('GET', '/api/users');
+    open.checked = signupsOpen = signups;
     list.replaceChildren(...users.map((u) => {
       const del = h('button', { class: 'danger', onclick: () => {
         if (!confirm(`Delete ${u.username} and all ${u.entries} of their entries? This cannot be undone.`)) return;
         busy(del, err, async () => { await api('DELETE', '/api/users', { id: u.id }); await load(); });
       } }, 'Delete');
-      return h('div', { class: 'person' }, h('div', {}, h('strong', {}, u.username), h('div', { class: 'soft small' }, `${u.isAdmin ? 'Admin · ' : ''}${u.entries} ${u.entries === 1 ? 'entry' : 'entries'}`)), u.id !== S.user.id && del);
+      return h('div', { class: 'person' }, h('div', {}, h('strong', {}, u.username), h('div', { class: 'soft small' }, `${u.isAdmin ? 'Admin · ' : ''}${u.entries} ${u.entries === 1 ? 'entry' : 'entries'} · Joined ${new Date(u.createdAt).toLocaleDateString()}`)), u.id !== S.user.id && del);
     }));
   };
-  dialog('People', h('p', { class: 'soft small' }, 'Each person has a private vault. You can see how many entries they have, but not what is in them.'), list, h('section', { class: 'stack' }, h('div', {}, invite), out, err));
+  dialog('People', h('p', { class: 'soft small' }, 'Each person has a private vault. You can see how many entries they have, but not what is in them.'), list, h('section', { class: 'stack' }, h('h2', {}, 'New people'),
+    h('label', { class: 'check' }, open, h('span', {}, 'Let people create their own accounts', h('span', { class: 'soft small block' }, 'Anyone who can open this page can join. They never see anyone else\'s vault.'))),
+    h('div', {}, invite), out, err));
   load().catch((e) => { err.textContent = e.message; });
 }
 
@@ -466,7 +477,8 @@ async function start() {
   if (!globalThis.isSecureContext || !crypto.subtle) return gate('Open this page over https', 'Your browser only allows encryption on a secure address. Use the https:// link the installer printed.');
   const hash = new URLSearchParams(location.hash.slice(1));
   try {
-    const { needsSetup } = await api('GET', '/api/status');
+    const { needsSetup, signups } = await api('GET', '/api/status');
+    signupsOpen = signups;
     if (needsSetup) register(hash.get('setup') || '', true);
     else if (hash.get('invite')) register(hash.get('invite'), false);
     else signIn();

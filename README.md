@@ -6,6 +6,7 @@ A self-hosted vault for recovery keys and backup codes, with a private encrypted
 
 ![An entry in JFkeyring](docs/vault.png)
 
+- **Accounts for everyone.** People create their own from the sign-in page, or you can switch that off and send invite links instead.
 - **Separate vaults** for each person. The panel never shows anyone else's keys, not even to the admin.
 - **Encrypted in the browser**, before anything reaches the server.
 - **Import the exact files** you were given, such as PDFs, key files and screenshots. They come back byte for byte. Up to 25 MB each.
@@ -63,6 +64,7 @@ Options go before `bash`: `PORT=9443`, `BIND=127.0.0.1` (this computer only), `D
 
 - Entries are encrypted in the browser with AES-256-GCM. The server stores only encrypted entries, plus usernames and entry counts.
 - Anyone who can change this repository or the server can change the code your browser runs. Protect both with two-factor sign-in.
+- Anyone who can open the page can create an account while sign-up is on. Turn it off under **People** if you want invite links only. Each account can store up to 500 MB of files.
 - Do not commit keys, backups or `.env` files.
 - Keep port 8443 off the public internet. Use a VPN for remote access.
 - Save your vault recovery code outside the vault, and download a backup from Account.
